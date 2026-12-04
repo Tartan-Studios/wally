@@ -42,10 +42,11 @@ impl PublishSubcommand {
             Url::parse(&manifest.package.registry)?
         };
 
+        let index_token = AuthStore::index_token(&index_url)?;
         let package_index = if global.use_temp_index {
-            PackageIndex::new_temp(&index_url, None)?
+            PackageIndex::new_temp(&index_url, index_token)?
         } else {
-            PackageIndex::new(&index_url, None)?
+            PackageIndex::new(&index_url, index_token)?
         };
 
         let api = package_index.config()?.api;

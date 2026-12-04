@@ -97,6 +97,24 @@ Parity with:
 * `cargo logout`
 * `npm logout`
 
+### Authentication
+Wally keeps registry credentials in `~/.wally/auth.toml`, which `wally login` and `wally logout` edit:
+
+```toml
+# Bearer tokens sent to a registry's API, keyed by its API URL. They
+# authenticate publishing and, on a registry that requires it, downloads and
+# searches.
+[tokens]
+"https://registry.example.com" = "..."
+
+# Tokens for cloning a private index over HTTPS, keyed by the index URL a
+# manifest's `registry` names. A token is only offered to its own index.
+[index-tokens]
+"https://github.com/example/private-index" = "..."
+```
+
+When the `WALLY_AUTH_CONFIG` environment variable is set, Wally reads a document in this format from it instead of the file, so a tool that mints short-lived tokens can hand them to Wally without writing them to disk.
+
 ### `wally package [--list] --output <path>`
 Package the current project as a zip file suitable for uploading to the package registry. Useful for adding entries to the registry and debugging what ends up in the blob that will be uploaded. `--list` will output which files will be included instead of creating a zip file.
 

@@ -1,7 +1,7 @@
 [package]
 name = "wally"
 description = "Package manager for Roblox"
-version = "0.4.0-alpha.1"
+version = "0.4.0-tartan.1"
 license = "MPL-2.0"
 authors = ["Uplift Games <wally@uplift.games>"]
 edition = "2024"
@@ -32,6 +32,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1.0.33"
+base64 = "0.13"
 blake3 = "0.3.7"
 crossterm = "0.22.1"
 dirs = "3.0.1"

@@ -10,28 +10,122 @@ use std::path::Path;
 use anyhow::{Context, bail, format_err};
 use git2::build::RepoBuilder;
 use git2::{
-    Cred, CredentialType, FetchOptions, RemoteCallbacks, Repository, RepositoryInitOptions,
+    CertificateCheckStatus, Cred, CredentialType, FetchOptions, RemoteCallbacks, Repository,
+    RepositoryInitOptions,
 };
 use url::Url;
 use walkdir::WalkDir;
+
+/// GitHub's published SSH host key fingerprints, from
+/// https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints
+pub const GITHUB_SSH_FINGERPRINTS: &[&str] = &[
+    "SHA256:uNiVztksCsDhcc0u9e8BujQXVUpKZIDTMczCvj3tD2s",
+    "SHA256:p2QAMXNIC1TJYWeIOttrVc98/R1BUQWu3/LiyKgUfQM",
+    "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU",
+];
+
+/// How to authenticate to an index's Git remote.
+#[derive(Clone, Default)]
+pub enum GitCredentials {
+    /// The machine's own Git configuration: its credential helper over HTTPS
+    /// or its SSH agent.
+    #[default]
+    Default,
+
+    /// A token, such as a GitHub access token, offered over HTTPS.
+    Token(String),
+
+    /// A private key in OpenSSH or PEM form, offered over SSH. The remote's
+    /// host key must match one of `host_fingerprints`, `SHA256:` followed by
+    /// the unpadded base64 of the key's SHA-256, as `ssh-keygen -lf` prints.
+    SshKey {
+        private_key: String,
+        host_fingerprints: Vec<String>,
+    },
+}
+
+impl GitCredentials {
+    /// An SSH key for an index on GitHub, checked against GitHub's published
+    /// host keys.
+    pub fn github_ssh_key(private_key: String) -> Self {
+        Self::SshKey {
+            private_key,
+            host_fingerprints: GITHUB_SSH_FINGERPRINTS
+                .iter()
+                .map(|fingerprint| fingerprint.to_string())
+                .collect(),
+        }
+    }
+}
+
+impl From<Option<String>> for GitCredentials {
+    fn from(token: Option<String>) -> Self {
+        match token {
+            Some(token) => Self::Token(token),
+            None => Self::Default,
+        }
+    }
+}
+
+impl std::fmt::Debug for GitCredentials {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Default => write!(formatter, "default"),
+            Self::Token(_) => write!(formatter, "token"),
+            Self::SshKey { .. } => write!(formatter, "SSH key"),
+        }
+    }
+}
+
+/// `SHA256:` plus the unpadded base64 of a host key's SHA-256, as OpenSSH
+/// prints fingerprints.
+pub fn ssh_fingerprint(sha256: &[u8]) -> String {
+    format!(
+        "SHA256:{}",
+        base64::encode_config(sha256, base64::STANDARD_NO_PAD)
+    )
+}
 
 /// Based roughly on Cargo's approach to handling authentication, but very pared
 /// down.
 ///
 /// https://github.com/rust-lang/cargo/blob/79b397d72c557eb6444a2ba0dc00a211a226a35a/src/cargo/sources/git/utils.rs#L588
-fn make_credentials_callback(
-    access_token: Option<String>,
-    config: &git2::Config,
-) -> impl (FnMut(&str, Option<&str>, CredentialType) -> Result<Cred, git2::Error>) + '_ {
+fn make_credentials_callback<'a>(
+    credentials: &'a GitCredentials,
+    config: &'a git2::Config,
+) -> impl (FnMut(&str, Option<&str>, CredentialType) -> Result<Cred, git2::Error>) + 'a {
     let mut cred_helper_tried = false;
     let mut token_tried = false;
+    let mut key_tried = false;
 
     move |url, username, allowed_types| {
+        if let GitCredentials::SshKey { private_key, .. } = credentials {
+            if allowed_types.contains(CredentialType::USERNAME) {
+                return Cred::username(username.unwrap_or("git"));
+            }
+            if allowed_types.contains(CredentialType::SSH_KEY) && !key_tried {
+                key_tried = true;
+                return Cred::ssh_key_from_memory(
+                    username.unwrap_or("git"),
+                    None,
+                    private_key,
+                    None,
+                );
+            }
+            return Err(git2::Error::from_str(
+                "the index's SSH key was not accepted",
+            ));
+        }
+
         if allowed_types.contains(CredentialType::USER_PASS_PLAINTEXT) {
-            if let Some(token) = &access_token {
+            if let GitCredentials::Token(token) = credentials {
                 if !token_tried {
                     token_tried = true;
-                    return Cred::userpass_plaintext(&token, "");
+                    // The token is the password. GitHub accepts a personal
+                    // access token with any username, but an app installation
+                    // token only with x-access-token, and neither as a username
+                    // with an empty password.
+                    return Cred::userpass_plaintext(username.unwrap_or("x-access-token"), token);
                 }
             } else {
                 if !cred_helper_tried {
@@ -47,6 +141,46 @@ fn make_credentials_callback(
 
         Err(git2::Error::from_str("no authentication available"))
     }
+}
+
+/// Callbacks for every fetch and push: credentials, plus, when an SSH key is
+/// configured, a check of the remote's host key against the pinned
+/// fingerprints. Without pins, libgit2 decides as it always has.
+fn remote_callbacks<'a>(
+    credentials: &'a GitCredentials,
+    config: &'a git2::Config,
+) -> RemoteCallbacks<'a> {
+    let mut callbacks = RemoteCallbacks::new();
+    callbacks.credentials(make_credentials_callback(credentials, config));
+    if let GitCredentials::SshKey {
+        host_fingerprints, ..
+    } = credentials
+    {
+        callbacks.certificate_check(move |certificate, host| {
+            let Some(hostkey) = certificate.as_hostkey() else {
+                return Ok(CertificateCheckStatus::CertificatePassthrough);
+            };
+            let Some(sha256) = hostkey.hash_sha256() else {
+                return Err(git2::Error::from_str(&format!(
+                    "{} offered no SHA-256 host key fingerprint",
+                    host
+                )));
+            };
+            let offered = ssh_fingerprint(sha256);
+            if host_fingerprints
+                .iter()
+                .any(|pinned| pinned.trim_end_matches('=') == offered)
+            {
+                Ok(CertificateCheckStatus::CertificateOk)
+            } else {
+                Err(git2::Error::from_str(&format!(
+                    "the SSH host key of {} ({}) is not one of the index's pinned keys",
+                    host, offered
+                )))
+            }
+        });
+    }
+    callbacks
 }
 
 /// We want to use a mock repo in tests but we don't want have to manually initialise it
@@ -91,7 +225,7 @@ pub fn init_test_repo(path: &Path) -> anyhow::Result<()> {
 }
 
 pub fn open_or_clone(
-    access_token: Option<String>,
+    credentials: &GitCredentials,
     url: &Url,
     path: &Path,
 ) -> anyhow::Result<Repository> {
@@ -108,7 +242,7 @@ pub fn open_or_clone(
             }
 
             fs_err::create_dir_all(path)?;
-            clone(access_token, url, path)
+            clone(credentials, url, path)
                 .with_context(|| format!("Error cloning Git repository {}", url))?
         }
     };
@@ -116,14 +250,11 @@ pub fn open_or_clone(
     Ok(repo)
 }
 
-pub fn clone(access_token: Option<String>, url: &Url, into: &Path) -> anyhow::Result<Repository> {
+pub fn clone(credentials: &GitCredentials, url: &Url, into: &Path) -> anyhow::Result<Repository> {
     let git_config = git2::Config::open_default()?;
 
-    let mut callbacks = RemoteCallbacks::new();
-    callbacks.credentials(make_credentials_callback(access_token, &git_config));
-
     let mut fetch_options = FetchOptions::new();
-    fetch_options.remote_callbacks(callbacks);
+    fetch_options.remote_callbacks(remote_callbacks(credentials, &git_config));
 
     let mut builder = RepoBuilder::new();
     builder.fetch_options(fetch_options);
@@ -134,7 +265,7 @@ pub fn clone(access_token: Option<String>, url: &Url, into: &Path) -> anyhow::Re
 
 pub fn commit_and_push(
     repository: &Repository,
-    access_token: Option<String>,
+    credentials: &GitCredentials,
     message: &str,
     index_path: &Path,
     modified_file: &Path,
@@ -168,8 +299,7 @@ pub fn commit_and_push(
     let mut callback_called = false;
     {
         let mut origin = repository.find_remote("origin")?;
-        let mut callbacks = RemoteCallbacks::new();
-        callbacks.credentials(make_credentials_callback(access_token, &git_config));
+        let mut callbacks = remote_callbacks(credentials, &git_config);
         callbacks.push_update_reference(|refname, status| {
             assert_eq!(refname, "refs/heads/main");
             if let Some(s) = status {
@@ -190,14 +320,11 @@ pub fn commit_and_push(
     ref_status
 }
 
-pub fn update_index(access_token: Option<String>, repository: &Repository) -> anyhow::Result<()> {
+pub fn update_index(credentials: &GitCredentials, repository: &Repository) -> anyhow::Result<()> {
     let git_config = git2::Config::open_default()?;
 
-    let mut callbacks = RemoteCallbacks::new();
-    callbacks.credentials(make_credentials_callback(access_token, &git_config));
-
     let mut fetch_options = FetchOptions::new();
-    fetch_options.remote_callbacks(callbacks);
+    fetch_options.remote_callbacks(remote_callbacks(credentials, &git_config));
 
     repository
         .find_remote("origin")?
@@ -218,4 +345,42 @@ pub fn update_index(access_token: Option<String>, repository: &Repository) -> an
         .with_context(|| format!("could not reset git repo to fetch_head"))?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn fingerprints_print_like_ssh_keygen() {
+        // ssh-keygen -lf prints SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU
+        // for the SHA-256 of nothing.
+        let empty = [
+            0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14, 0x9a, 0xfb, 0xf4, 0xc8, 0x99, 0x6f,
+            0xb9, 0x24, 0x27, 0xae, 0x41, 0xe4, 0x64, 0x9b, 0x93, 0x4c, 0xa4, 0x95, 0x99, 0x1b,
+            0x78, 0x52, 0xb8, 0x55,
+        ];
+        assert_eq!(
+            ssh_fingerprint(&empty),
+            "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU"
+        );
+    }
+
+    #[test]
+    fn github_keys_are_pinned_for_github_indexes() {
+        match GitCredentials::github_ssh_key("key".to_owned()) {
+            GitCredentials::SshKey {
+                host_fingerprints, ..
+            } => assert_eq!(host_fingerprints.len(), GITHUB_SSH_FINGERPRINTS.len()),
+            _ => panic!("expected an SSH key"),
+        }
+    }
+
+    #[test]
+    fn credentials_never_print_their_secret() {
+        let token = GitCredentials::Token("ghs_secret".to_owned());
+        let key = GitCredentials::github_ssh_key("PRIVATE KEY".to_owned());
+        assert_eq!(format!("{:?}", token), "token");
+        assert_eq!(format!("{:?}", key), "SSH key");
+    }
 }

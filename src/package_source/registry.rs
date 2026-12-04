@@ -49,8 +49,10 @@ impl Registry {
     }
 
     fn index(&self) -> anyhow::Result<&Arc<PackageIndex>> {
-        self.index
-            .get_or_try_init(|| Ok(Arc::new(PackageIndex::new(&self.index_url, None)?)))
+        self.index.get_or_try_init(|| {
+            let token = AuthStore::index_token(&self.index_url)?;
+            Ok(Arc::new(PackageIndex::new(&self.index_url, token)?))
+        })
     }
 
     fn api_url(&self) -> anyhow::Result<Url> {
