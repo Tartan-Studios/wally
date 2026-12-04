@@ -1,14 +1,16 @@
 name: Tartan release
 
-# Tartan Studios builds an unchanged upstream tag for every platform Rokit
-# installs on, including Linux arm64, which upstream does not publish
-# (TAR-2656). TARTAN.md says how to release one.
+# Tartan Studios releases two kinds of tag (TARTAN.md says how):
+# - an unchanged upstream tag, vX.Y.Z, built for every platform Rokit installs
+#   on, including Linux arm64, which upstream does not publish (TAR-2656);
+# - a Tartan build, vX.Y.Z-tartan.N, of a commit on this fork's main, which
+#   also carries a zip of the registry backend for AWS Lambda.
 
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: The upstream tag to build and release, such as v0.3.2.
+        description: The tag to build and release, such as v0.3.2 or v0.4.0-tartan.1.
         required: true
         type: string
       dry-run:
@@ -28,8 +30,12 @@ concurrency:
 env:
   TOOL: wally
   PACKAGE: wally
-  RUST_TOOLCHAIN: "1.70.0"
-  TAG: ${{ inputs.tag || 'v0.3.2' }}
+  BACKEND: wally-registry-backend
+  # Upstream tags build as upstream released them; Tartan builds use the
+  # toolchain the backend's Dockerfile names.
+  UPSTREAM_TOOLCHAIN: "1.70.0"
+  TARTAN_TOOLCHAIN: "1.98.1"
+  TAG: ${{ inputs.tag }}
   DRY_RUN: ${{ github.event_name == 'pull_request' || inputs.dry-run }}
 
 jobs:
@@ -40,10 +46,14 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
       commit: ${{ steps.version.outputs.commit }}
+      kind: ${{ steps.version.outputs.kind }}
+      toolchain: ${{ steps.version.outputs.toolchain }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: refs/tags/${{ env.TAG }}
+          # A pull request dry-runs its own head as a Tartan build.
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || format('refs/tags/{0}', inputs.tag) }}
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Match the tag to the package version
@@ -51,26 +61,65 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
         run: |
           set -euo pipefail
           number='(0|[1-9][0-9]*)'
-          if ! [[ "$TAG" =~ ^v?$number\.$number\.$number$ ]]; then
-            echo "::error::Upstream release tags are X.Y.Z or vX.Y.Z, not $TAG."
+          upstream="^v?$number\.$number\.$number$"
+          tartan="^$number\.$number\.$number-tartan\.$number$"
+          if [[ "$EVENT" == pull_request ]]; then
+            kind=tartan
+          elif [[ "$TAG" =~ $upstream ]]; then
+            kind=upstream
+          elif [[ "$TAG" =~ ^v && "${TAG#v}" =~ $tartan ]]; then
+            kind=tartan
+          else
+            echo "::error::Release tags are upstream's X.Y.Z or vX.Y.Z, or Tartan's vX.Y.Z-tartan.N, not $TAG."
             exit 1
           fi
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
-          version="$(cargo "+$RUST_TOOLCHAIN" metadata --no-deps --format-version 1 |
+          if [[ "$kind" == upstream ]]; then
+            toolchain="$UPSTREAM_TOOLCHAIN"
+          else
+            toolchain="$TARTAN_TOOLCHAIN"
+          fi
+          rustup toolchain install "$toolchain" --profile minimal
+          version="$(cargo "+$toolchain" metadata --no-deps --format-version 1 |
             jq -er --arg package "$PACKAGE" '.packages[] | select(.name == $package) | .version')"
-          if [[ "$version" != "${TAG#v}" ]]; then
-            echo "::error::$PACKAGE is version $version at $TAG."
-            exit 1
+          backend_version="$(cargo "+$toolchain" metadata --no-deps --format-version 1 |
+            jq -r --arg package "$BACKEND" '.packages[] | select(.name == $package) | .version')"
+          if [[ "$kind" == tartan ]]; then
+            if ! [[ "$version" =~ $tartan ]]; then
+              echo "::error::A Tartan build's version is X.Y.Z-tartan.N, not $version."
+              exit 1
+            fi
+            if [[ "$backend_version" != "$version" ]]; then
+              echo "::error::$BACKEND is version $backend_version, not $version."
+              exit 1
+            fi
           fi
-          if [[ "$DRY_RUN" != true ]] && gh release view "$TAG" --repo "$REPOSITORY" > /dev/null 2>&1; then
-            echo "::error::$TAG is already released."
-            exit 1
+          if [[ "$EVENT" != pull_request ]]; then
+            if [[ "$version" != "${TAG#v}" ]]; then
+              echo "::error::$PACKAGE is version $version at $TAG."
+              exit 1
+            fi
+            if [[ "$kind" == tartan ]]; then
+              git fetch --no-tags origin main
+              if ! git merge-base --is-ancestor HEAD FETCH_HEAD; then
+                echo "::error::$TAG is not on main. Tartan builds come only from main."
+                exit 1
+              fi
+            fi
+            if [[ "$DRY_RUN" != true ]] && gh release view "$TAG" --repo "$REPOSITORY" > /dev/null 2>&1; then
+              echo "::error::$TAG is already released."
+              exit 1
+            fi
           fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          {
+            echo "version=$version"
+            echo "commit=$(git rev-parse HEAD)"
+            echo "kind=$kind"
+            echo "toolchain=$toolchain"
+          } >> "$GITHUB_OUTPUT"
 
   build:
     name: Build ${{ matrix.os }} ${{ matrix.arch }}
@@ -99,6 +148,7 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
           OS: ${{ matrix.os }}
+          RUST_TOOLCHAIN: ${{ needs.check.outputs.toolchain }}
         run: |
           set -euo pipefail
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target "$TARGET"
@@ -149,10 +199,67 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  backend:
+    # A zip for a Lambda function on the provided.al2023 runtime with AWS
+    # Lambda Web Adapter: the server as `bootstrap`, with OpenSSL and libgit2
+    # linked statically, built against Amazon Linux 2023's glibc. Its name has
+    # no OS word, so Rokit never picks it for the wally CLI.
+    name: Build the registry backend for Lambda
+    needs: check
+    if: ${{ needs.check.outputs.kind == 'tartan' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    container: public.ecr.aws/amazonlinux/amazonlinux:2023
+    steps:
+      - name: Install build tools
+        run: dnf install -y --setopt=install_weak_deps=False gcc make perl git tar gzip zip findutils which glibc-common
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ needs.check.outputs.commit }}
+          persist-credentials: false
+
+      - name: Build
+        env:
+          RUST_TOOLCHAIN: ${{ needs.check.outputs.toolchain }}
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
+            sh -s -- -y --profile minimal --default-toolchain "$RUST_TOOLCHAIN"
+          . "$HOME/.cargo/env"
+          cargo build --release --locked --package "$BACKEND" \
+            --features s3-storage,aws-secrets,wally/vendored-openssl,wally/vendored-libgit2
+
+      - name: Package
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          set -euo pipefail
+          staging="$RUNNER_TEMP/backend"
+          mkdir -p "$staging" "$RUNNER_TEMP/dist"
+          cp "target/release/$BACKEND" "$staging/bootstrap"
+          chmod 0755 "$staging/bootstrap"
+          libraries="$(ldd "$staging/bootstrap")"
+          echo "$libraries"
+          if grep -Ei 'libssl|libcrypto|libgit2|libssh2|not found' <<< "$libraries"; then
+            echo "::error::bootstrap links a library the Lambda runtime may lack."
+            exit 1
+          fi
+          cp LICENSE.txt "$staging/"
+          cd "$staging"
+          zip -q -X "$RUNNER_TEMP/dist/$BACKEND-$VERSION-lambda-al2023-x86_64.zip" bootstrap LICENSE.txt
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: dist-backend
+          path: ${{ runner.temp }}/dist/
+          if-no-files-found: error
+          retention-days: 7
+
   publish:
     name: Publish
-    needs: [check, build]
-    if: ${{ github.event_name == 'workflow_dispatch' && !inputs.dry-run }}
+    needs: [check, build, backend]
+    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && !inputs.dry-run && needs.check.result == 'success' && needs.build.result == 'success' && (needs.backend.result == 'success' || (needs.backend.result == 'skipped' && needs.check.outputs.kind == 'upstream')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -170,6 +277,8 @@ jobs:
           REPOSITORY: ${{ github.repository }}
           VERSION: ${{ needs.check.outputs.version }}
           COMMIT: ${{ needs.check.outputs.commit }}
+          KIND: ${{ needs.check.outputs.kind }}
+          RUST_TOOLCHAIN: ${{ needs.check.outputs.toolchain }}
           WORKFLOW_COMMIT: ${{ github.sha }}
         run: |
           set -euo pipefail
@@ -177,7 +286,14 @@ jobs:
           for zip in ./*.zip; do
             sha256sum "${zip#./}" > "$zip.sha256"
           done
-          notes="Upstream $TOOL $TAG, commit $COMMIT, unchanged, built with Rust $RUST_TOOLCHAIN by"
-          notes+=" .github/workflows/tartan-release.yml at $WORKFLOW_COMMIT for Linux arm64 and x86_64, macOS arm64 and"
-          notes+=" x86_64, and Windows x86_64."
+          platforms="Linux arm64 and x86_64, macOS arm64 and x86_64, and Windows x86_64"
+          if [[ "$KIND" == upstream ]]; then
+            notes="Upstream $TOOL $TAG, commit $COMMIT, unchanged, built with Rust $RUST_TOOLCHAIN by"
+            notes+=" .github/workflows/tartan-release.yml at $WORKFLOW_COMMIT for $platforms."
+          else
+            notes="Tartan Studios' build of $TOOL, commit $COMMIT on this fork's main, built with Rust $RUST_TOOLCHAIN by"
+            notes+=" .github/workflows/tartan-release.yml at $WORKFLOW_COMMIT for $platforms."
+            notes+=" It adds WALLY_AUTH_CONFIG, index tokens and the backend's jwt auth mode to upstream; see CHANGELOG.md."
+            notes+=" $BACKEND-$VERSION-lambda-al2023-x86_64.zip is the registry backend for AWS Lambda's provided.al2023 runtime."
+          fi
           gh release create "$TAG" ./* --repo "$REPOSITORY" --verify-tag --title "$TOOL $VERSION" --notes "$notes"

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 use url::Url;
 
-use crate::git_util;
+use crate::git_util::{self, GitCredentials};
 use crate::manifest::Manifest;
 use crate::package_name::PackageName;
 
@@ -39,9 +39,9 @@ pub struct PackageIndex {
     /// cache is never emptied.
     package_cache: Mutex<HashMap<PackageName, Arc<PackageMetadata>>>,
 
-    /// A GitHub Personal Access Token to use before trying the machine's local
-    /// configuration.
-    access_token: Option<String>,
+    /// How to authenticate to the index's Git remote: a token, such as a
+    /// GitHub access token, an SSH key, or the machine's own configuration.
+    credentials: GitCredentials,
 
     /// If this index is contained in a temporary location, like when running
     /// tests or a registry server, hold onto it here so that it'll be dropped
@@ -52,15 +52,16 @@ pub struct PackageIndex {
 
 impl PackageIndex {
     pub fn new(index_url: &Url, access_token: Option<String>) -> anyhow::Result<Self> {
+        let credentials = GitCredentials::from(access_token);
         let path = index_path(index_url)?;
-        let repository = git_util::open_or_clone(access_token.clone(), index_url, &path)?;
+        let repository = git_util::open_or_clone(&credentials, index_url, &path)?;
 
         let index = Self {
             url: index_url.clone(),
             path,
             repository: Mutex::new(repository),
             package_cache: Mutex::new(HashMap::new()),
-            access_token,
+            credentials,
             temp_dir: None,
         };
 
@@ -77,16 +78,22 @@ impl PackageIndex {
     }
 
     pub fn new_temp(index_url: &Url, access_token: Option<String>) -> anyhow::Result<Self> {
+        Self::new_temp_with(index_url, GitCredentials::from(access_token))
+    }
+
+    /// Like `new_temp`, with any kind of Git credentials, such as the SSH
+    /// deploy key a registry server pushes with.
+    pub fn new_temp_with(index_url: &Url, credentials: GitCredentials) -> anyhow::Result<Self> {
         let temp_dir = tempfile::tempdir()?;
         let path = temp_dir.path().to_owned();
-        let repository = git_util::open_or_clone(access_token.clone(), index_url, &path)?;
+        let repository = git_util::open_or_clone(&credentials, index_url, &path)?;
 
         let index = Self {
             url: index_url.clone(),
             path,
             repository: Mutex::new(repository),
             package_cache: Mutex::new(HashMap::new()),
-            access_token,
+            credentials,
             temp_dir: Some(temp_dir),
         };
 
@@ -101,7 +108,7 @@ impl PackageIndex {
             "Updating package index {}...",
             repository.find_remote("origin")?.url().unwrap()
         );
-        git_util::update_index(self.access_token.clone(), &repository)
+        git_util::update_index(&self.credentials, &repository)
             .with_context(|| format!("could not update package index"))?;
 
         Ok(())
@@ -141,7 +148,7 @@ impl PackageIndex {
 
         git_util::commit_and_push(
             &repo,
-            self.access_token.clone(),
+            &self.credentials,
             &format!("Publish {}", manifest.package_id()),
             &self.path,
             &package_path,
@@ -239,7 +246,7 @@ impl PackageIndex {
 
         git_util::commit_and_push(
             &repo,
-            self.access_token.clone(),
+            &self.credentials,
             &format!("Add owner for {}/*", scope),
             &self.path,
             &path,

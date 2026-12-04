@@ -7,7 +7,13 @@ use rocket::{
     local::blocking::{Client, LocalResponse},
 };
 
-use crate::{auth::AuthMode, config::Config, server, storage::StorageMode};
+use crate::{
+    auth::AuthMode,
+    config::Config,
+    jwt::{self, testing::Issuer},
+    server,
+    storage::StorageMode,
+};
 
 fn init_test_index_remote() -> anyhow::Result<url::Url> {
     let temp_dir = tempfile::tempdir()?;
@@ -59,6 +65,9 @@ fn new_client_with_remote(auth: AuthMode, index_url: url::Url) -> Client {
         },
         auth,
         github_token: None,
+        index_ssh_key: None,
+        index_ssh_key_secret: None,
+        index_ssh_fingerprints: None,
         minimum_wally_version: None,
     }));
 
@@ -312,3 +321,86 @@ fn publish_then_publish_elsewhere() {
 #[test]
 #[ignore]
 fn yank() {}
+
+fn bearer(token: &str) -> Header<'static> {
+    Header::new("Authorization", format!("Bearer {}", token))
+}
+
+#[test]
+fn jwt_reads_need_a_read_token() {
+    let issuer = Issuer::new();
+    let client = new_client(AuthMode::Jwt(issuer.auth()));
+    let read = |token: Option<String>| {
+        let mut request = client.get("/v1/package-contents/biff/minimal/0.1.0");
+        if let Some(token) = token {
+            request = request.header(bearer(&token));
+        }
+        request.dispatch().status()
+    };
+
+    assert_eq!(read(None), Status::Unauthorized);
+    assert_eq!(read(Some("garbage".to_owned())), Status::Unauthorized);
+    assert_eq!(
+        read(Some(Issuer::new().token("wally:read"))),
+        Status::Unauthorized
+    );
+    let now = jwt::now();
+    let expired = issuer.sign(&jwt::testing::claims("wally:read", now - 1000, now - 100));
+    assert_eq!(read(Some(expired)), Status::Unauthorized);
+    assert_eq!(read(Some(issuer.token("wally:publish"))), Status::Forbidden);
+    assert_eq!(read(Some(issuer.token("wally:read"))), Status::Ok);
+
+    let metadata = client.get("/v1/package-metadata/biff/minimal").dispatch();
+    assert_eq!(metadata.status(), Status::Unauthorized);
+    let search = client.get("/v1/package-search?query=minimal").dispatch();
+    assert_eq!(search.status(), Status::Unauthorized);
+    let search = client
+        .get("/v1/package-search?query=minimal")
+        .header(bearer(&issuer.token("wally:read")))
+        .dispatch();
+    assert_eq!(search.status(), Status::Ok);
+
+    // The root stays open, so a load balancer can check the registry is up.
+    assert_eq!(client.get("/").dispatch().status(), Status::Ok);
+}
+
+#[test]
+fn jwt_publishing_needs_a_publish_token() {
+    let issuer = Issuer::new();
+    let client = new_client(AuthMode::Jwt(issuer.auth()));
+    let contents = PackageBuilder::new("biff/hud@1.0.0").contents();
+    let publish = |token: Option<String>| {
+        let mut request = client
+            .post("/v1/publish")
+            .header(Accept::JSON)
+            .body(contents.data());
+        if let Some(token) = token {
+            request = request.header(bearer(&token));
+        }
+        request.dispatch().status()
+    };
+
+    assert_eq!(publish(None), Status::Unauthorized);
+    assert_eq!(publish(Some(issuer.token("wally:read"))), Status::Forbidden);
+    assert_eq!(
+        publish(Some(Issuer::new().token("wally:read wally:publish"))),
+        Status::Unauthorized
+    );
+    let now = jwt::now();
+    let expired = issuer.sign(&jwt::testing::claims(
+        "wally:read wally:publish",
+        now - 1000,
+        now - 100,
+    ));
+    assert_eq!(publish(Some(expired)), Status::Unauthorized);
+    assert_eq!(
+        publish(Some(issuer.token("wally:read wally:publish"))),
+        Status::Ok
+    );
+
+    let read = client
+        .get("/v1/package-contents/biff/hud/1.0.0")
+        .header(bearer(&issuer.token("wally:read")))
+        .dispatch();
+    assert_eq!(read.status(), Status::Ok);
+}

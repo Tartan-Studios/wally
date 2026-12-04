@@ -125,6 +125,49 @@ fn check_token_arg() {
         .expect("Publish did not use the provided token in the publish request");
 }
 
+/// A token handed over in WALLY_AUTH_CONFIG, in auth.toml's format, is used without
+/// reading ~/.wally/auth.toml, so a tool can pass short-lived tokens through
+/// the environment and never write them to disk.
+#[test]
+#[serial]
+fn check_token_from_wally_auth() {
+    let test_projects = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/test-projects"));
+    let test_registry = Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/test-registries/primary-registry"
+    ));
+
+    git_util::init_test_repo(&test_registry.join("index")).unwrap();
+
+    let args = Args {
+        global: GlobalOptions {
+            test_registry: true,
+            use_temp_index: true,
+            check_token: Some("short-lived".to_owned()),
+            ..Default::default()
+        },
+        subcommand: Subcommand::Publish(PublishSubcommand {
+            project_path: test_projects.join("minimal"),
+            token: None,
+        }),
+    };
+
+    // The index's config.json names http://localhost, which Url writes with a
+    // trailing slash; the key matches with or without one.
+    // SAFETY: the test is serial, so no other thread reads the environment.
+    unsafe {
+        std::env::set_var(
+            libwally::auth::AUTH_VARIABLE,
+            "[tokens]\n\"http://localhost\" = \"short-lived\"\n",
+        );
+    }
+    let result = args.run();
+    unsafe {
+        std::env::remove_var(libwally::auth::AUTH_VARIABLE);
+    }
+    result.expect("Publish did not use the token from WALLY_AUTH_CONFIG");
+}
+
 #[test]
 fn check_rejected_publish_errors() {
     let error = publish_with_response("422 Unprocessable Entity", "Version already exists")

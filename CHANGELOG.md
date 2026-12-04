@@ -8,6 +8,10 @@
 * Pre-built binaries are now available for Windows, macOS, and Linux on both x86_64 and aarch64 ([#267])
 * Upgrade Rust edition to 2024 ([#273])
 * Fixed `wally publish` exiting successfully when the registry rejects the upload ([#274])
+* Added `WALLY_AUTH_CONFIG`, which hands Wally its auth config through the environment instead of `~/.wally/auth.toml`
+* Added `[index-tokens]` to the auth config, for cloning a private index over HTTPS
+* Added the backend's `jwt` auth mode, which requires short-lived ES256 tokens with a `wally:read` scope for every read route and `wally:publish` for publishing
+* Added SSH deploy keys for the backend's index, read from config or AWS Secrets Manager and checked against pinned host keys
 
 [#211]: https://github.com/UpliftGames/wally/pull/211
 [#214]: https://github.com/UpliftGames/wally/pull/214

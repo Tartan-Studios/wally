@@ -12,6 +12,7 @@ use rocket::{
 use serde::{Deserialize, Serialize};
 
 use crate::error::Error;
+use crate::jwt::{self, JwtAuth, PUBLISH_SCOPE, READ_SCOPE, Refusal};
 use crate::{config::Config, error::ApiErrorStatus};
 
 #[derive(Deserialize, Serialize)]
@@ -28,6 +29,10 @@ pub enum AuthMode {
         #[serde(rename = "client-secret")]
         client_secret: String,
     },
+    /// Short-lived ES256 tokens from a trusted issuer. Every read route needs
+    /// a token with the `wally:read` scope and publishing needs
+    /// `wally:publish`.
+    Jwt(JwtAuth),
     Unauthenticated,
 }
 
@@ -66,6 +71,7 @@ impl fmt::Debug for AuthMode {
             AuthMode::ApiKey(_) => write!(formatter, "API key"),
             AuthMode::DoubleApiKey { .. } => write!(formatter, "double API key"),
             AuthMode::GithubOAuth { .. } => write!(formatter, "Github OAuth"),
+            AuthMode::Jwt(auth) => write!(formatter, "JWT from {}", auth.issuer),
             AuthMode::Unauthenticated => write!(formatter, "no authentication"),
         }
     }
@@ -88,6 +94,28 @@ fn match_api_key<T>(request: &Request<'_>, key: &str, result: T) -> Outcome<T, E
             .status(Status::Unauthorized)
             .into()
     }
+}
+
+fn bearer_token(request: &Request<'_>) -> Option<String> {
+    match request.headers().get_one("authorization") {
+        Some(key) if key.starts_with("Bearer ") => Some(key[7..].trim().to_owned()),
+        _ => None,
+    }
+}
+
+fn verify_jwt(
+    request: &Request<'_>,
+    auth: &JwtAuth,
+    scope: &'static str,
+) -> Result<jwt::Verified, Error> {
+    let Some(token) = bearer_token(request) else {
+        return Err(format_err!("a registry token is required").status(Status::Unauthorized));
+    };
+    auth.verify(&token, scope, jwt::now())
+        .map_err(|refusal| match refusal {
+            Refusal::MissingScope(_) => format_err!("{}", refusal).status(Status::Forbidden),
+            _ => format_err!("{}", refusal).status(Status::Unauthorized),
+        })
 }
 
 async fn verify_github_token(
@@ -177,6 +205,7 @@ async fn verify_github_token(
 pub enum ReadAccess {
     Public,
     ApiKey,
+    Token,
 }
 
 #[rocket::async_trait]
@@ -197,6 +226,10 @@ impl<'r> FromRequest<'r> for ReadAccess {
                 None => Outcome::Success(ReadAccess::Public),
                 Some(key) => match_api_key(request, key, ReadAccess::ApiKey),
             },
+            AuthMode::Jwt(auth) => match verify_jwt(request, auth, READ_SCOPE) {
+                Ok(_) => Outcome::Success(ReadAccess::Token),
+                Err(error) => error.into(),
+            },
         }
     }
 }
@@ -204,6 +237,7 @@ impl<'r> FromRequest<'r> for ReadAccess {
 pub enum WriteAccess {
     ApiKey,
     Github(GithubInfo),
+    Token { subject: String },
 }
 
 impl WriteAccess {
@@ -216,6 +250,9 @@ impl WriteAccess {
 
         let has_permission = match self {
             WriteAccess::ApiKey => true,
+            // The issuer decides who may publish; the token carries no scopes
+            // of the package kind, so it may publish to any of them.
+            WriteAccess::Token { .. } => true,
             WriteAccess::Github(github_info) => {
                 match index.is_scope_owner(scope, github_info.id())? {
                     true => true,
@@ -254,6 +291,12 @@ impl<'r> FromRequest<'r> for WriteAccess {
                 client_id,
                 client_secret,
             } => verify_github_token(request, client_id, client_secret).await,
+            AuthMode::Jwt(auth) => match verify_jwt(request, auth, PUBLISH_SCOPE) {
+                Ok(verified) => Outcome::Success(WriteAccess::Token {
+                    subject: verified.subject,
+                }),
+                Err(error) => error.into(),
+            },
         }
     }
 }

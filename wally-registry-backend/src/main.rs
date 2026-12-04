@@ -4,6 +4,7 @@ extern crate rocket;
 mod auth;
 mod config;
 mod error;
+mod jwt;
 mod search;
 mod storage;
 
@@ -20,6 +21,7 @@ use figment::{
     providers::{Env, Format, Toml},
 };
 use libwally::{
+    git_util::GitCredentials,
     manifest::{MANIFEST_FILE_NAME, Manifest},
     package_id::PackageId,
     package_index::PackageIndex,
@@ -43,7 +45,7 @@ use serde_json::json;
 use storage::StorageMode;
 use zip::ZipArchive;
 
-use crate::auth::{ReadAccess, WriteAccess};
+use crate::auth::{AuthMode, ReadAccess, WriteAccess};
 use crate::config::Config;
 use crate::error::{ApiErrorContext, ApiErrorStatus, Error};
 use crate::search::SearchBackend;
@@ -163,6 +165,10 @@ async fn publish(
         .status(Status::Unauthorized));
     }
 
+    if let WriteAccess::Token { subject } = &authorization {
+        println!("{} is publishing {}", subject, package_id);
+    }
+
     // If a user can write but isn't in the scope owner file then we should add them!
     if let WriteAccess::Github(github_info) = authorization {
         let user_id = github_info.id();
@@ -227,6 +233,11 @@ pub fn server(figment: Figment) -> rocket::Rocket<Build> {
     let config: Config = figment.extract().expect("could not read configuration");
 
     println!("Using authentication mode: {:?}", config.auth);
+    if let AuthMode::Jwt(auth) = &config.auth {
+        auth.check().expect("invalid jwt auth configuration");
+    }
+
+    let credentials = index_credentials(&config).expect("could not load the index's credentials");
 
     println!("Using storage backend: {:?}", config.storage);
     let storage_backend: Box<dyn StorageBackend> = match config.storage {
@@ -240,8 +251,11 @@ pub fn server(figment: Figment) -> rocket::Rocket<Build> {
         }
     };
 
-    println!("Cloning package index repository...");
-    let package_index = PackageIndex::new_temp(&config.index_url, config.github_token).unwrap();
+    println!(
+        "Cloning package index repository with {:?} credentials...",
+        credentials
+    );
+    let package_index = PackageIndex::new_temp_with(&config.index_url, credentials).unwrap();
 
     println!("Initializing search backend...");
     let search_backend = SearchBackend::new(&package_index).unwrap();
@@ -263,6 +277,62 @@ pub fn server(figment: Figment) -> rocket::Rocket<Build> {
         .manage(RwLock::new(search_backend))
         .attach(AdHoc::config::<Config>())
         .attach(Cors)
+}
+
+/// How the registry authenticates to its index: an SSH key, given inline or
+/// read from AWS Secrets Manager, checked against pinned host keys; else the
+/// GitHub token; else the machine's own Git configuration.
+fn index_credentials(config: &Config) -> anyhow::Result<GitCredentials> {
+    let key = match (&config.index_ssh_key, &config.index_ssh_key_secret) {
+        (Some(_), Some(_)) => {
+            anyhow::bail!("set index_ssh_key or index_ssh_key_secret, not both")
+        }
+        (Some(key), None) => Some(key.clone()),
+        (None, Some(arn)) => Some(read_secret(arn)?),
+        (None, None) => None,
+    };
+    let Some(private_key) = key else {
+        return Ok(GitCredentials::from(config.github_token.clone()));
+    };
+    if config.index_url.scheme() != "ssh" {
+        anyhow::bail!("an index SSH key needs an ssh:// index_url");
+    }
+    Ok(match &config.index_ssh_fingerprints {
+        Some(fingerprints) if !fingerprints.is_empty() => GitCredentials::SshKey {
+            private_key,
+            host_fingerprints: fingerprints.clone(),
+        },
+        Some(_) => anyhow::bail!("index_ssh_fingerprints is empty"),
+        None => GitCredentials::github_ssh_key(private_key),
+    })
+}
+
+#[cfg(feature = "aws-secrets")]
+fn read_secret(arn: &str) -> anyhow::Result<String> {
+    use rusoto_core::{Region, credential::ChainProvider, request::HttpClient};
+    use rusoto_secretsmanager::{GetSecretValueRequest, SecretsManager, SecretsManagerClient};
+
+    let client =
+        SecretsManagerClient::new_with(HttpClient::new()?, ChainProvider::new(), Region::default());
+    let request = GetSecretValueRequest {
+        secret_id: arn.to_owned(),
+        ..Default::default()
+    };
+    let future = client.get_secret_value(request);
+    let response = match tokio::runtime::Handle::try_current() {
+        Ok(handle) => tokio::task::block_in_place(|| handle.block_on(future)),
+        Err(_) => tokio::runtime::Runtime::new()?.block_on(future),
+    }
+    .context("could not read the index's SSH key from Secrets Manager")?;
+    response
+        .secret_string
+        .filter(|secret| !secret.trim().is_empty())
+        .context("the index's SSH key secret has no string value")
+}
+
+#[cfg(not(feature = "aws-secrets"))]
+fn read_secret(_arn: &str) -> anyhow::Result<String> {
+    anyhow::bail!("index_ssh_key_secret needs the aws-secrets feature")
 }
 
 fn configure_gcs(bucket: String, cache_size: Option<u64>) -> anyhow::Result<GcsStorage> {

@@ -113,7 +113,7 @@ fn prompt_github_auth(api: url::Url, github_oauth_id: &str) -> anyhow::Result<()
 fn fetch_package_index_config(project_path: &Path) -> anyhow::Result<PackageIndexConfig> {
     let manifest = Manifest::load(project_path)?;
     let registry = Url::parse(&manifest.package.registry)?;
-    let package_index = PackageIndex::new(&registry, None)?;
+    let package_index = PackageIndex::new(&registry, AuthStore::index_token(&registry)?)?;
     package_index.config()
 }
 

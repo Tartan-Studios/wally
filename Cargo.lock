@@ -2658,6 +2658,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "rusoto_secretsmanager"
+version = "0.48.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6e3331ce698e92491f53bf3abad5bb2bc3f72e9c8794a89d0137de1bbb3f3e3b"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "futures",
+ "rusoto_core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "rusoto_signature"
 version = "0.48.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3851,9 +3865,10 @@ dependencies = [
 
 [[package]]
 name = "wally"
-version = "0.4.0-alpha.1"
+version = "0.4.0-tartan.1"
 dependencies = [
  "anyhow",
+ "base64 0.13.1",
  "blake3",
  "crossterm",
  "dirs",
@@ -3889,10 +3904,11 @@ dependencies = [
 
 [[package]]
 name = "wally-registry-backend"
-version = "0.4.0-alpha.1"
+version = "0.4.0-tartan.1"
 dependencies = [
  "anyhow",
  "async-trait",
+ "base64 0.13.1",
  "cloud-storage-lite",
  "constant_time_eq",
  "figment",
@@ -3902,9 +3918,11 @@ dependencies = [
  "glob",
  "moka",
  "reqwest",
+ "ring 0.17.14",
  "rocket",
  "rusoto_core",
  "rusoto_s3",
+ "rusoto_secretsmanager",
  "semver 0.11.0",
  "serde",
  "serde_json",
