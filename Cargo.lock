@@ -3865,7 +3865,7 @@ dependencies = [
 
 [[package]]
 name = "wally"
-version = "0.4.0-tartan.1"
+version = "0.4.0-tartan.2"
 dependencies = [
  "anyhow",
  "base64 0.13.1",
@@ -3889,6 +3889,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serial_test",
+ "sha2",
  "structopt",
  "tempfile",
  "time 0.3.55",
@@ -3904,7 +3905,7 @@ dependencies = [
 
 [[package]]
 name = "wally-registry-backend"
-version = "0.4.0-tartan.1"
+version = "0.4.0-tartan.2"
 dependencies = [
  "anyhow",
  "async-trait",
