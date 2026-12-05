@@ -237,7 +237,8 @@ pub fn server(figment: Figment) -> rocket::Rocket<Build> {
         auth.check().expect("invalid jwt auth configuration");
     }
 
-    let credentials = index_credentials(&config).expect("could not load the index's credentials");
+    let credentials = index_credentials(&config)
+        .unwrap_or_else(|error| exit_with("could not load the index's credentials", error));
 
     println!("Using storage backend: {:?}", config.storage);
     let storage_backend: Box<dyn StorageBackend> = match config.storage {
@@ -255,7 +256,8 @@ pub fn server(figment: Figment) -> rocket::Rocket<Build> {
         "Cloning package index repository with {:?} credentials...",
         credentials
     );
-    let package_index = PackageIndex::new_temp_with(&config.index_url, credentials).unwrap();
+    let package_index = PackageIndex::new_temp_with(&config.index_url, credentials)
+        .unwrap_or_else(|error| exit_with("could not clone the package index", error));
 
     println!("Initializing search backend...");
     let search_backend = SearchBackend::new(&package_index).unwrap();
@@ -277,6 +279,13 @@ pub fn server(figment: Figment) -> rocket::Rocket<Build> {
         .manage(RwLock::new(search_backend))
         .attach(AdHoc::config::<Config>())
         .attach(Cors)
+}
+
+/// Reports a startup failure with its causes and exits, rather than
+/// panicking with a backtrace hint.
+fn exit_with(what: &str, error: anyhow::Error) -> ! {
+    eprintln!("{}: {:#}", what, error);
+    std::process::exit(1)
 }
 
 /// How the registry authenticates to its index: an SSH key, given inline or

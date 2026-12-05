@@ -20,7 +20,7 @@ use walkdir::WalkDir;
 /// https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints
 pub const GITHUB_SSH_FINGERPRINTS: &[&str] = &[
     "SHA256:uNiVztksCsDhcc0u9e8BujQXVUpKZIDTMczCvj3tD2s",
-    "SHA256:p2QAMXNIC1TJYWeIOttrVc98/R1BUQWu3/LiyKgUfQM",
+    "SHA256:p2QAMXNIC1TJYWeIOttrVc98/R1BUFWu3/LiyKgUfQM",
     "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU",
 ];
 
@@ -173,10 +173,15 @@ fn remote_callbacks<'a>(
             {
                 Ok(CertificateCheckStatus::CertificateOk)
             } else {
-                Err(git2::Error::from_str(&format!(
+                // libgit2 replaces a refusal's message with its own generic
+                // one, so say which key was refused here too.
+                let message = format!(
                     "the SSH host key of {} ({}) is not one of the index's pinned keys",
                     host, offered
-                )))
+                );
+                log::error!("{}", message);
+                eprintln!("{}", message);
+                Err(git2::Error::from_str(&message))
             }
         });
     }
@@ -350,6 +355,74 @@ pub fn update_index(credentials: &GitCredentials, repository: &Repository) -> an
 #[cfg(test)]
 mod test {
     use super::*;
+
+    /// Clones from the real github.com over SSH with a key GitHub has never
+    /// seen. The host key is checked before authentication, so a pinned
+    /// GitHub key must get as far as being refused for authentication.
+    #[test]
+    #[ignore = "needs network access to github.com"]
+    fn github_host_keys_pass_and_an_unknown_key_is_refused_for_auth() {
+        let key = std::env::var("WALLY_TEST_SSH_KEY_FILE").expect("set WALLY_TEST_SSH_KEY_FILE");
+        let private_key = fs_err::read_to_string(key).unwrap();
+        let url = Url::parse("ssh://git@github.com/UpliftGames/wally-index.git").unwrap();
+        let into = tempfile::tempdir().unwrap();
+        let error = clone(
+            &GitCredentials::github_ssh_key(private_key),
+            &url,
+            into.path(),
+        )
+        .err()
+        .expect("an unregistered key cloned from GitHub");
+        let message = format!("{:#}", error);
+        assert!(
+            message.contains("the index's SSH key was not accepted"),
+            "{}",
+            message
+        );
+
+        // Pins that GitHub's keys do not match are refused before any
+        // authentication; nothing falls back to accepting the key.
+        let wrong = GitCredentials::SshKey {
+            private_key: fs_err::read_to_string(std::env::var("WALLY_TEST_SSH_KEY_FILE").unwrap())
+                .unwrap(),
+            host_fingerprints: vec![ssh_fingerprint(&[0; 32])],
+        };
+        let into = tempfile::tempdir().unwrap();
+        let message = format!(
+            "{:#}",
+            clone(&wrong, &url, into.path())
+                .err()
+                .expect("an unpinned host key was accepted")
+        );
+        assert!(message.contains("hostkey"), "{}", message);
+    }
+
+    /// GitHub's SSH host keys, as https://api.github.com/meta publishes them
+    /// in `ssh_keys`.
+    const GITHUB_HOST_KEYS: &[&str] = &[
+        "AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl",
+        "AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBEmKSENjQEezOmxkZMy7opKgwFB9nkt5YRrYMjNuG5N87uRgg6CLrbo5wAdT/y6v0mKV0U2w0WZ2YB/++Tpockg=",
+        "AAAAB3NzaC1yc2EAAAADAQABAAABgQCj7ndNxQowgcQnjshcLrqPEiiphnt+VTTvDP6mHBL9j1aNUkY4Ue1gvwnGLVlOhGeYrnZaMgRK6+PKCUXaDbC7qtbW8gIkhL7aGCsOr/C56SJMy/BCZfxd1nWzAOxSDPgVsmerOBYfNqltV9/hWCqBywINIR+5dIg6JTJ72pcEpEjcYgXkE2YEFXV1JHnsKgbLWNlhScqb2UmyRkQyytRLtL+38TGxkxCflmO+5Z8CSSNY7GidjMIZ7Q4zMjA2n1nGrlTDkzwDCsw+wqFPGQA179cnfGWOWRVruj16z6XyvxvjJwbz0wQZ75XK5tKSb7FNyeIEs4TT4jk+S4dhPeAUC5y+bDYirYgM4GC7uEnztnZyaVWQ7B381AK4Qdrwt51ZqExKbQpTUNn+EjqoTwvqNj4kqx5QUCI0ThS/YkOxJCXmPUWZbhjpCg56i+2aB6CmK2JGhn57K5mj0MNdBXA4/WnwH6XoPWJzK5Nyu2zB3nAZp+S5hpQs+p1vN1/wsjk=",
+    ];
+
+    /// Each pinned fingerprint is worked out from GitHub's published public
+    /// keys, so a mistyped pin fails here rather than at clone time.
+    #[test]
+    fn github_pins_match_githubs_published_host_keys() {
+        use sha2::{Digest, Sha256};
+        let derived: Vec<String> = GITHUB_HOST_KEYS
+            .iter()
+            .map(|key| ssh_fingerprint(&Sha256::digest(&base64::decode(key).unwrap())))
+            .collect();
+        let mut pinned: Vec<String> = GITHUB_SSH_FINGERPRINTS
+            .iter()
+            .map(|pin| pin.to_string())
+            .collect();
+        let mut derived_sorted = derived.clone();
+        pinned.sort();
+        derived_sorted.sort();
+        assert_eq!(pinned, derived_sorted);
+    }
 
     #[test]
     fn fingerprints_print_like_ssh_keygen() {
