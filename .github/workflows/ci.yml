@@ -20,7 +20,7 @@ defaults:
 jobs:
   fmt:
     name: Check formatting
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -51,11 +51,11 @@ jobs:
             cargo-args: --package wally
 
           - name: Linux x86_64
-            runner-os: ubuntu-22.04
+            runner-os: blacksmith-2vcpu-ubuntu-2204
             cargo-target: x86_64-unknown-linux-gnu
 
           - name: Linux aarch64
-            runner-os: ubuntu-22.04-arm
+            runner-os: blacksmith-2vcpu-ubuntu-2204-arm
             cargo-target: aarch64-unknown-linux-gnu
 
           - name: macOS x86_64

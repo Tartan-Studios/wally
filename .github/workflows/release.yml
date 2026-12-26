@@ -16,7 +16,7 @@ defaults:
 jobs:
   init:
     name: Init
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     outputs:
       version: ${{ steps.get_version.outputs.value }}
     steps:
@@ -46,12 +46,12 @@ jobs:
             cargo-target: aarch64-pc-windows-msvc
 
           - name: Linux x86_64
-            runner-os: ubuntu-22.04
+            runner-os: blacksmith-2vcpu-ubuntu-2204
             artifact-name: wally-${{ needs.init.outputs.version }}-linux-x86_64
             cargo-target: x86_64-unknown-linux-gnu
 
           - name: Linux aarch64
-            runner-os: ubuntu-22.04-arm
+            runner-os: blacksmith-2vcpu-ubuntu-2204-arm
             artifact-name: wally-${{ needs.init.outputs.version }}-linux-aarch64
             cargo-target: aarch64-unknown-linux-gnu
 
@@ -94,7 +94,7 @@ jobs:
 
   release-github:
     name: Release (GitHub)
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     needs: ["init", "build"]
     steps:
       - name: Checkout repository
@@ -123,7 +123,7 @@ jobs:
 
   release-crates:
     name: Release (crates.io)
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     needs: ["init", "build"]
     steps:
       - name: Checkout repository

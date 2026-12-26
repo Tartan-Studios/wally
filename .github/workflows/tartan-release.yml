@@ -41,7 +41,7 @@ env:
 jobs:
   check:
     name: Check the tag
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 10
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -128,8 +128,8 @@ jobs:
       fail-fast: true
       matrix:
         include:
-          - { os: linux, arch: x86_64, runner: ubuntu-24.04, target: x86_64-unknown-linux-gnu }
-          - { os: linux, arch: aarch64, runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
+          - { os: linux, arch: x86_64, runner: blacksmith-2vcpu-ubuntu-2404, target: x86_64-unknown-linux-gnu }
+          - { os: linux, arch: aarch64, runner: blacksmith-2vcpu-ubuntu-2404-arm, target: aarch64-unknown-linux-gnu }
           - { os: macos, arch: aarch64, runner: macos-15, target: aarch64-apple-darwin }
           - { os: macos, arch: x86_64, runner: macos-15-intel, target: x86_64-apple-darwin }
           - { os: windows, arch: x86_64, runner: windows-2022, target: x86_64-pc-windows-msvc }
@@ -207,7 +207,7 @@ jobs:
     name: Build the registry backend for Lambda
     needs: check
     if: ${{ needs.check.outputs.kind == 'tartan' }}
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 45
     container: public.ecr.aws/amazonlinux/amazonlinux:2023
     steps:
@@ -260,7 +260,7 @@ jobs:
     name: Publish
     needs: [check, build, backend]
     if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && !inputs.dry-run && needs.check.result == 'success' && needs.build.result == 'success' && (needs.backend.result == 'success' || (needs.backend.result == 'skipped' && needs.check.outputs.kind == 'upstream')) }}
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 10
     permissions:
       contents: write
