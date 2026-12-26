@@ -36,12 +36,12 @@ jobs:
       matrix:
         include:
           - name: Windows x86_64
-            runner-os: windows-2022
+            runner-os: blacksmith-2vcpu-windows-2025
             artifact-name: wally-${{ needs.init.outputs.version }}-windows-x86_64
             cargo-target: x86_64-pc-windows-msvc
 
           - name: Windows aarch64
-            runner-os: windows-11-arm
+            runner-os: blacksmith-2vcpu-windows-2025
             artifact-name: wally-${{ needs.init.outputs.version }}-windows-aarch64
             cargo-target: aarch64-pc-windows-msvc
 
@@ -56,12 +56,12 @@ jobs:
             cargo-target: aarch64-unknown-linux-gnu
 
           - name: macOS x86_64
-            runner-os: macos-15
+            runner-os: blacksmith-6vcpu-macos-15
             artifact-name: wally-${{ needs.init.outputs.version }}-macos-x86_64
             cargo-target: x86_64-apple-darwin
 
           - name: macOS aarch64
-            runner-os: macos-15
+            runner-os: blacksmith-6vcpu-macos-15
             artifact-name: wally-${{ needs.init.outputs.version }}-macos-aarch64
             cargo-target: aarch64-apple-darwin
 

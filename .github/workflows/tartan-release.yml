@@ -130,9 +130,9 @@ jobs:
         include:
           - { os: linux, arch: x86_64, runner: blacksmith-2vcpu-ubuntu-2404, target: x86_64-unknown-linux-gnu }
           - { os: linux, arch: aarch64, runner: blacksmith-2vcpu-ubuntu-2404-arm, target: aarch64-unknown-linux-gnu }
-          - { os: macos, arch: aarch64, runner: macos-15, target: aarch64-apple-darwin }
-          - { os: macos, arch: x86_64, runner: macos-15-intel, target: x86_64-apple-darwin }
-          - { os: windows, arch: x86_64, runner: windows-2022, target: x86_64-pc-windows-msvc }
+          - { os: macos, arch: aarch64, runner: blacksmith-6vcpu-macos-15, target: aarch64-apple-darwin }
+          - { os: macos, arch: x86_64, runner: blacksmith-6vcpu-macos-15, target: x86_64-apple-darwin }
+          - { os: windows, arch: x86_64, runner: blacksmith-2vcpu-windows-2025, target: x86_64-pc-windows-msvc }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     defaults:
@@ -154,7 +154,23 @@ jobs:
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target "$TARGET"
           if [[ "$OS" == macos ]]; then
             export OPENSSL_STATIC=1
-            OPENSSL_DIR="$(brew --prefix openssl@3)"
+            if [[ "$TARGET" == x86_64-apple-darwin ]]; then
+              # Homebrew installs arm64 libraries here. Upstream tags lack vendored-openssl.
+              brew fetch --build-from-source openssl@3
+              source_dir="$RUNNER_TEMP/openssl-source"
+              OPENSSL_DIR="$RUNNER_TEMP/openssl-x86_64"
+              mkdir -p "$source_dir"
+              tar -xf "$(brew --cache --build-from-source openssl@3)" -C "$source_dir" --strip-components=1
+              (
+                cd "$source_dir"
+                ./Configure darwin64-x86_64-cc no-shared no-tests --prefix="$OPENSSL_DIR" --libdir=lib
+                make -j"$(sysctl -n hw.ncpu)" build_sw
+                make install_sw
+              )
+              lipo "$OPENSSL_DIR/lib/libcrypto.a" -verify_arch x86_64
+            else
+              OPENSSL_DIR="$(brew --prefix openssl@3)"
+            fi
             export OPENSSL_DIR
           fi
           cargo "+$RUST_TOOLCHAIN" build --release --locked --package "$PACKAGE" --bin "$TOOL" --target "$TARGET"
@@ -173,6 +189,9 @@ jobs:
           mkdir -p "$staging" "$RUNNER_TEMP/dist"
           cp "target/$TARGET/release/$executable" "$staging/"
           if [[ "$OS" == macos ]]; then
+            cpu="$ARCH"
+            [[ "$cpu" == aarch64 ]] && cpu=arm64
+            lipo "$staging/$executable" -verify_arch "$cpu"
             libraries="$(otool -L "$staging/$executable")"
             echo "$libraries"
             if tail -n +2 <<< "$libraries" | grep -Ev '^[[:space:]]+(/usr/lib/|/System/)'; then
@@ -193,6 +212,7 @@ jobs:
           fi
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: github.event_name == 'workflow_dispatch'
         with:
           name: dist-${{ matrix.os }}-${{ matrix.arch }}
           path: ${{ runner.temp }}/dist/
@@ -250,6 +270,7 @@ jobs:
           zip -q -X "$RUNNER_TEMP/dist/$BACKEND-$VERSION-lambda-al2023-x86_64.zip" bootstrap LICENSE.txt
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: github.event_name == 'workflow_dispatch'
         with:
           name: dist-backend
           path: ${{ runner.temp }}/dist/
