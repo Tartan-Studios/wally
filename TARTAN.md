@@ -45,3 +45,11 @@ registry downloads that zip, checks its `.sha256` and deploys it themselves.
 
 A pull request into `main` dry-runs the workflow on its own head as a Tartan
 build, the backend zip included, so its crates must carry a Tartan version.
+Pull requests build and check the packages locally on each runner. Only manual
+runs upload the zips as workflow artifacts, including manual dry runs.
+
+Blacksmith runs Windows jobs on x64 and macOS jobs on Apple Silicon. The
+Windows ARM64 CI job cross-compiles the CLI and its tests without executing
+ARM64 binaries. Windows x64 still runs the tests. The Intel macOS release
+cross-compiles OpenSSL from Homebrew's verified source and checks the binary
+architecture and linked libraries before packaging.

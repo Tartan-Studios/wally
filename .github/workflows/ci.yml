@@ -20,7 +20,7 @@ defaults:
 jobs:
   fmt:
     name: Check formatting
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -40,30 +40,32 @@ jobs:
       matrix:
         include:
           - name: Windows x86_64
-            runner-os: windows-2022
+            runner-os: blacksmith-2vcpu-windows-2025
             cargo-target: x86_64-pc-windows-msvc
 
           # The registry backend depends on ring 0.16, which doesn't build for
           # Windows on ARM, so only check the CLI there.
           - name: Windows aarch64
-            runner-os: windows-11-arm
+            runner-os: blacksmith-2vcpu-windows-2025
             cargo-target: aarch64-pc-windows-msvc
             cargo-args: --package wally
+            # Blacksmith Windows hosts are x64. Link the ARM64 tests without executing them.
+            test-args: --no-run
 
           - name: Linux x86_64
-            runner-os: ubuntu-22.04
+            runner-os: blacksmith-2vcpu-ubuntu-2204
             cargo-target: x86_64-unknown-linux-gnu
 
           - name: Linux aarch64
-            runner-os: ubuntu-22.04-arm
+            runner-os: blacksmith-2vcpu-ubuntu-2204-arm
             cargo-target: aarch64-unknown-linux-gnu
 
           - name: macOS x86_64
-            runner-os: macos-15
+            runner-os: blacksmith-6vcpu-macos-15
             cargo-target: x86_64-apple-darwin
 
           - name: macOS aarch64
-            runner-os: macos-15
+            runner-os: blacksmith-6vcpu-macos-15
             cargo-target: aarch64-apple-darwin
 
     name: CI - ${{ matrix.name }}
@@ -93,5 +95,5 @@ jobs:
       - name: Test
         run: |
           cargo test \
-          --locked --all-features \
+          --locked --all-features ${{ matrix.test-args }} \
           --target ${{ matrix.cargo-target }} ${{ matrix.cargo-args }}
